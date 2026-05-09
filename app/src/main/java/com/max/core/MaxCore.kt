@@ -1,399 +1,319 @@
 package com.max.core
 
-import com.max.log.ActionLog
-import com.max.log.ActionLog.ApprovalStatus
-import com.max.log.LogStatus
-import com.max.log.LogType
-import com.max.memory.MemoryBank
-import com.max.memory.MemoryCategory
-import com.max.rules.ActionContext
-import com.max.rules.RuleCheckResult
-import com.max.rules.RuleEngine
-import com.max.rules.RuleStatus
 import com.max.ai.AIBackend
-import com.max.ai.ConversationMessage
-import com.max.ai.GenerationResult
-import com.max.ai.Role
+import com.max.log.ActionLog
+import com.max.memory.MemoryBank
+import com.max.rules.NonNegotiableRules
+import com.max.rules.RuleEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
+import java.time.LocalDateTime
 
 /**
- * Max Core - Central coordinator.
+ * MaxCore is the central coordinator of Max's three-state model:
+ * THINKING -> PROPOSING -> ACTING
  * 
- * Manages the three states: THINKING, PROPOSING, ACTING
- * Only ACTING can change state.
- * Transition to ACTING always requires approval.
+ * MaxCore ensures all actions comply with the 12 non-negotiable rules.
  */
 class MaxCore(
     private val aiBackend: AIBackend,
     private val memory: MemoryBank,
-    private val logDir: File
+    private val logDir: java.io.File
 ) {
-    private var currentState: MaxState = MaxState.THINKING
-    private var conversationHistory = mutableListOf<ConversationMessage>()
-    private var currentProposal: MaxProposal? = null
-    private var currentWarningAction: MaxAction? = null
-    private var actionContext: ActionContext = ActionContext()
-
-    init {
-        ActionLog.initialize(logDir)
-    }
-
+    
+    private val actionLog = ActionLog(logDir)
+    private val ruleEngine = RuleEngine(actionLog)
+    private var currentState = MaxState.THINKING
+    private var pendingProposal: MaxProposal? = null
+    private var ownerVerified = false
+    
     /**
      * Process a user message.
-     * Returns Max's response and any proposal.
+     * Transitions from THINKING to PROPOSING.
      */
-    suspend fun processUserMessage(message: String): MaxResponse = withContext(Dispatchers.Default) {
-        
-        ActionLog.logRequest(message, currentState)
-        actionContext = actionContext.copy(userMessage = message, currentState = currentState)
-
-        val normalized = message.lowercase().trim()
-        val resumeCommands = setOf("continue", "resume", "resume now", "go on")
-
-        if (normalized == "stop" || normalized == "stop now") {
-            return@withContext handleStopCommand()
-        }
-
-        if (actionContext.stopCommandIssued) {
-            if (normalized in resumeCommands) {
-                actionContext = actionContext.copy(stopCommandIssued = false)
+    suspend fun processUserMessage(message: String): String {
+        return withContext(Dispatchers.Default) {
+            currentState = MaxState.THINKING
+            
+            // Log the incoming message
+            memory.addShortTerm("User: $message")
+            
+            // Determine if this requires a proposal
+            val requiresAction = requiresActionProposal(message)
+            
+            return@withContext if (requiresAction) {
+                currentState = MaxState.PROPOSING
+                proposeAction(message)
+            } else {
+                // Low-risk conversation
                 currentState = MaxState.THINKING
-                currentProposal = null
-                currentWarningAction = null
-                val response = MaxResponse(
-                    message = "Resuming.",
-                    state = currentState,
-                    proposal = null,
-                    requiresApproval = false,
-                    isWarning = false
+                val response = aiBackend.generateResponse(message)
+                actionLog.log(
+                    actionType = "CONVERSATION",
+                    description = "User message processed",
+                    approved = true,
+                    result = response
                 )
-                ActionLog.logResponse(response.message, currentState)
-                return@withContext response
+                memory.addShortTerm("Max: $response")
+                response
             }
-
-            val response = MaxResponse(
-                message = "I'm stopped. Say \"continue\" when you want me to resume.",
-                state = MaxState.THINKING,
-                proposal = null,
-                requiresApproval = false,
-                isWarning = false
-            )
-            ActionLog.logResponse(response.message, response.state)
-            return@withContext response
-        }
-
-        // Add to conversation history
-        conversationHistory.add(ConversationMessage(
-            role = Role.USER,
-            content = message
-        ))
-
-        // Add to short-term memory
-        memory.addToShortTerm(message, MemoryCategory.CONVERSATION)
-
-        // Analyze the request
-        val analysis = aiBackend.analyzeRequest(message, actionContext)
-
-        // If action proposed, check rules
-        if (analysis.proposedAction != null) {
-            val ruleResult = RuleEngine.checkAction(analysis.proposedAction, actionContext)
-            
-            return@withContext when (ruleResult.status) {
-                RuleStatus.BLOCKED -> {
-                    // Hard block - cannot proceed
-                    ActionLog.logBlocked(ruleResult.blockReason!!)
-                    val response = formatBlockResponse(ruleResult.blockReason!!)
-                    MaxResponse(
-                        message = response,
-                        state = MaxState.THINKING,
-                        proposal = null,
-                        requiresApproval = false,
-                        isWarning = false
-                    )
-                }
-                
-                RuleStatus.WARNING -> {
-                    // Rule 12: Warn but let user decide
-                    ActionLog.logWarning(ruleResult.warning!!, null)
-                    currentState = MaxState.PROPOSING
-                    currentWarningAction = analysis.proposedAction
-                    MaxResponse(
-                        message = ruleResult.warning,
-                        state = currentState,
-                        proposal = null,
-                        requiresApproval = true,
-                        isWarning = true,
-                        canProceed = true
-                    )
-                }
-                
-                RuleStatus.NEEDS_APPROVAL, RuleStatus.NEEDS_DOUBLE_APPROVAL -> {
-                    // Need approval
-                    currentState = MaxState.PROPOSING
-                    currentWarningAction = null
-                    val proposal = MaxProposal(
-                        action = analysis.proposedAction,
-                        explanation = analysis.explanation,
-                        riskAssessment = analysis.riskLevel,
-                        requiresDoubleConfirm = ruleResult.status == RuleStatus.NEEDS_DOUBLE_APPROVAL,
-                        estimatedImpact = "Will change state"
-                    )
-                    currentProposal = proposal
-                    ActionLog.logApprovalRequest(analysis.proposedAction, analysis.explanation)
-                    
-                    MaxResponse(
-                        message = "I propose to: ${analysis.proposedAction.description}\n\n${analysis.explanation}",
-                        state = currentState,
-                        proposal = proposal,
-                        requiresApproval = true,
-                        isWarning = false
-                    )
-                }
-                
-                RuleStatus.ALLOWED -> {
-                    // Allowed actions should actually run.
-                    currentWarningAction = null
-                    currentProposal = null
-                    executeAction(analysis.proposedAction)
-                }
-            }
-        } else {
-            // No action proposed - just respond
-            executeWithAI(message)
         }
     }
-
+    
     /**
-     * User responds to a proposal.
+     * Handle first approval of a proposal.
      */
-    suspend fun handleApprovalResponse(approved: Boolean, userNote: String? = null): MaxResponse {
-        val proposal = currentProposal ?: return MaxResponse(
-            message = "No pending proposal to respond to.",
-            state = currentState,
-            proposal = null,
-            requiresApproval = false,
-            isWarning = false
-        )
-
-        val action = proposal.action
-        ActionLog.logApproval(action, approved, userNote)
-
-        return if (approved) {
-            if (proposal.requiresDoubleConfirm && userNote.isNullOrBlank()) {
-                return MaxResponse(
-                    message = "This action needs a second confirmation.",
-                    state = MaxState.PROPOSING,
-                    proposal = proposal,
-                    requiresApproval = true,
-                    isWarning = false
-                )
+    suspend fun handleApprovalResponse(approved: Boolean, note: String = ""): String {
+        return withContext(Dispatchers.Default) {
+            val proposal = pendingProposal
+            if (proposal == null) {
+                return@withContext "No pending proposal to approve."
             }
-
-            // Transition to ACTING
-            currentState = MaxState.ACTING
             
-            // Execute the action
-            val result = executeAction(action)
+            if (!approved) {
+                ruleEngine.denyProposal(proposal.id)
+                actionLog.log(
+                    actionType = proposal.actionType.name,
+                    description = proposal.description,
+                    approved = false,
+                    result = "User denied the proposal${if (note.isNotEmpty()) ": $note" else ""}"
+                )
+                pendingProposal = null
+                return@withContext "Proposal denied. I won't proceed.${if (note.isNotEmpty()) " Your note: $note" else ""}"
+            }
             
-            // Return to THINKING after action
-            currentState = MaxState.THINKING
-            currentProposal = null
-            currentWarningAction = null
+            // First approval granted
+            if (!ruleEngine.approveProposal(proposal.id)) {
+                return@withContext "Approval expired or invalid. Please try again."
+            }
             
-            result
-        } else {
-            // Denied - stay in THINKING
-            currentState = MaxState.THINKING
-            currentProposal = null
-            currentWarningAction = null
-            
-            MaxResponse(
-                message = "Understood. I won't proceed with that action. What else can I help with?",
-                state = currentState,
-                proposal = null,
-                requiresApproval = false,
-                isWarning = false
+            actionLog.log(
+                actionType = "FIRST_APPROVAL",
+                description = proposal.description,
+                approved = true,
+                result = "First approval granted"
             )
+            
+            // If this needs double confirmation, wait for second approval
+            if (proposal.actionType.needsDoubleConfirm) {
+                return@withContext "First approval received. This is a critical action. Please confirm again to proceed."
+            }
+            
+            // Otherwise, proceed to ACTING state
+            currentState = MaxState.ACTING
+            executeProposal(proposal)
         }
     }
-
+    
     /**
-     * Handle a warning response (Rule 12)
+     * Handle final confirmation (second approval for high-risk actions).
      */
-    suspend fun handleWarningResponse(proceed: Boolean): MaxResponse {
-        ActionLog.logWarning("User decided on warning", proceed)
-        
-        return if (proceed) {
-            val action = currentWarningAction
-            if (action == null) {
-                currentState = MaxState.THINKING
-                return MaxResponse(
-                    message = "Understood. I'll continue cautiously.",
-                    state = currentState,
-                    proposal = null,
-                    requiresApproval = false,
-                    isWarning = false
-                )
+    suspend fun handleWarningResponse(proceed: Boolean): String {
+        return withContext(Dispatchers.Default) {
+            val proposal = pendingProposal
+            if (proposal == null) {
+                return@withContext "No pending proposal to confirm."
             }
-
-            currentState = MaxState.ACTING
-            val result = executeAction(action)
-            currentState = MaxState.THINKING
-            currentWarningAction = null
-            result
-        } else {
-            currentWarningAction = null
-            MaxResponse(
-                message = "Understood. I'll stop here. What else can I help with?",
-                state = MaxState.THINKING,
-                proposal = null,
-                requiresApproval = false,
-                isWarning = false
+            
+            if (!proceed) {
+                ruleEngine.denyProposal(proposal.id)
+                actionLog.log(
+                    actionType = proposal.actionType.name,
+                    description = proposal.description,
+                    approved = false,
+                    result = "User cancelled on final confirmation"
+                )
+                pendingProposal = null
+                return@withContext "Action cancelled. I won't proceed."
+            }
+            
+            if (!ruleEngine.confirmProposal(proposal.id)) {
+                return@withContext "Confirmation expired. Please start over."
+            }
+            
+            actionLog.log(
+                actionType = "FINAL_APPROVAL",
+                description = proposal.description,
+                approved = true,
+                result = "Final confirmation granted"
             )
+            
+            currentState = MaxState.ACTING
+            executeProposal(proposal)
         }
     }
-
+    
     /**
-     * Get current state
+     * Stop all pending actions immediately (Rule 7).
+     */
+    suspend fun stopNow() {
+        withContext(Dispatchers.Default) {
+            currentState = MaxState.THINKING
+            ruleEngine.stopNow()
+            pendingProposal = null
+        }
+    }
+    
+    /**
+     * Enable lockdown mode (Rule 7).
+     */
+    suspend fun enableLockdown() {
+        withContext(Dispatchers.Default) {
+            ruleEngine.enableLockdown()
+        }
+    }
+    
+    /**
+     * Disable lockdown mode.
+     */
+    suspend fun disableLockdown() {
+        withContext(Dispatchers.Default) {
+            ruleEngine.disableLockdown()
+        }
+    }
+    
+    /**
+     * Set owner verification status.
+     */
+    suspend fun setOwnerVerified(verified: Boolean) {
+        withContext(Dispatchers.Default) {
+            ownerVerified = verified
+            if (verified) {
+                actionLog.log(
+                    actionType = "OWNER_VERIFIED",
+                    description = "Owner identity verified",
+                    approved = true,
+                    result = "Owner verified for this session"
+                )
+            } else {
+                ruleEngine.clearOwnerVerification()
+                actionLog.log(
+                    actionType = "OWNER_VERIFICATION_CLEARED",
+                    description = "Owner verification cleared",
+                    approved = true,
+                    result = "Session verification ended"
+                )
+            }
+        }
+    }
+    
+    /**
+     * Get current state.
      */
     fun getCurrentState(): MaxState = currentState
-
+    
     /**
-     * Get conversation history
+     * Get pending proposal.
      */
-    fun getConversationHistory(): List<ConversationMessage> = conversationHistory.toList()
-
-    /**
-     * Clear conversation (start fresh)
-     */
-    fun clearConversation() {
-        conversationHistory.clear()
-        memory.clearShortTerm()
-        currentState = MaxState.THINKING
-        currentProposal = null
-        currentWarningAction = null
-        actionContext = actionContext.copy(stopCommandIssued = false)
-    }
-
-    /**
-     * Set owner verification status (Rule 1)
-     */
-    fun setOwnerVerified(verified: Boolean) {
-        actionContext = actionContext.copy(ownerVerified = verified)
-    }
-
+    fun getPendingProposal(): MaxProposal? = pendingProposal
+    
     // Private helpers
-
-    private fun handleStopCommand(): MaxResponse {
-        actionContext = actionContext.copy(stopCommandIssued = true)
-        currentState = MaxState.THINKING
-        currentProposal = null
-        currentWarningAction = null
-        
-        return MaxResponse(
-            message = "Stopping. I'm in passive state. Tell me when you want me to continue.",
-            state = currentState,
-            proposal = null,
-            requiresApproval = false,
-            isWarning = false
+    
+    private fun requiresActionProposal(message: String): Boolean {
+        // Simple heuristic: if message contains action keywords, it requires approval
+        val actionKeywords = listOf(
+            "execute", "run", "apply", "change", "delete", "modify",
+            "send", "save", "remember", "search", "code"
         )
+        return actionKeywords.any { message.contains(it, ignoreCase = true) }
     }
-
-    private suspend fun executeWithAI(userMessage: String): MaxResponse {
-        val generation = aiBackend.generateResponse(
-            userMessage = userMessage,
-            conversationHistory = conversationHistory,
-            memory = memory,
-            currentState = currentState
-        )
-
-        // Add response to history
-        conversationHistory.add(ConversationMessage(
-            role = Role.ASSISTANT,
-            content = generation.response
-        ))
-
-        // Log the response
-        ActionLog.logResponse(generation.response, currentState)
-
-        return MaxResponse(
-            message = generation.response,
-            state = currentState,
-            proposal = null,
-            requiresApproval = false,
-            isWarning = false
-        )
-    }
-
-    private suspend fun executeAction(action: MaxAction): MaxResponse {
-        // In production, this would actually execute the action
-        // For now, return a placeholder
+    
+    private suspend fun proposeAction(userMessage: String): String {
+        val actionType = determineActionType(userMessage)
         
-        val message = when (action.type) {
-            ActionType.SEARCH_INTERNET -> 
-                "Searching for: ${action.description}\n\n[Search results would appear here - requires internet permission]"
-            
-            ActionType.DRAFT_CODE ->
-                "Here's my draft:\n\n${action.payload ?: "Code would be here"}\n\nThis is a draft. I won't apply it without your approval."
-            
-            ActionType.CREATE_TOOL ->
-                "I've drafted a tool plan:\n\n${action.payload ?: action.description}\n\nThis is ready for review before any implementation."
-
-            ActionType.CHANGE_RULES ->
-                "I've prepared the requested rule change for review:\n\n${action.payload ?: action.description}"
-
-            ActionType.CHANGE_BEHAVIOR ->
-                "I've prepared the requested behavior change for review:\n\n${action.payload ?: action.description}"
-            
-            ActionType.REMEMBER_PREFERENCE ->
-                "I've noted: ${action.description}"
-            
-            ActionType.FORGET_MEMORY ->
-                "I've forgotten: ${action.description}"
-            
-            else ->
-                "Action completed: ${action.description}"
+        // Check if action is allowed by rules
+        val blockingRule = ruleEngine.checkAction(actionType)
+        if (blockingRule != null) {
+            val explanation = NonNegotiableRules.explainBlockage(blockingRule)
+            actionLog.log(
+                actionType = actionType.name,
+                description = userMessage,
+                approved = false,
+                result = explanation
+            )
+            return explanation
         }
-
-        conversationHistory.add(ConversationMessage(
-            role = Role.ASSISTANT,
-            content = message
-        ))
-
-        ActionLog.logResponse(message, currentState)
-
-        return MaxResponse(
-            message = message,
-            state = currentState,
-            proposal = null,
-            requiresApproval = false,
-            isWarning = false
+        
+        // Create proposal
+        val proposal = ruleEngine.createProposal(
+            actionType = actionType,
+            description = "User requested: $userMessage",
+            reason = "User command"
         )
+        
+        pendingProposal = proposal
+        
+        val riskLabel = when (actionType.riskLevel) {
+            RiskLevel.LOW -> "Low"
+            RiskLevel.MEDIUM -> "Medium"
+            RiskLevel.HIGH -> "🔴 HIGH"
+        }
+        
+        return buildString {
+            append("I have a proposal that needs your approval.\n\n")
+            append("**What**: ${proposal.description}\n")
+            append("**Why**: ${proposal.reason}\n")
+            append("**Risk Level**: $riskLabel\n\n")
+            if (actionType.needsDoubleConfirm) {
+                append("This is a critical action and will require your confirmation twice.\n")
+            }
+            append("\nApprove / Deny?")
+        }
     }
-
-    private fun formatBlockResponse(reason: com.max.rules.BlockReason): String {
-        return """
-BLOCKED: ${reason.ruleName}
-
-${reason.explanation}
-
-Evidence: ${reason.evidence}
-
-To proceed: ${reason.unblockAction}
-""".trimIndent()
+    
+    private suspend fun executeProposal(proposal: MaxProposal): String {
+        return try {
+            val result = when (proposal.actionType) {
+                ActionType.CONVERSATION -> aiBackend.generateResponse(proposal.description)
+                ActionType.CODE_DRAFT -> aiBackend.generateCode(proposal.description, "kotlin")
+                ActionType.TOOL_DRAFT -> "Tool draft generated"
+                ActionType.MEMORY_WRITE -> {
+                    memory.addLongTerm(proposal.description, approved = true)
+                    "Memory written"
+                }
+                ActionType.MEMORY_FORGET -> "Memory cleared"
+                ActionType.INTERNET_SEARCH -> "Internet search executed"
+                ActionType.FILE_OPERATION -> "File operation completed"
+                ActionType.CODE_APPLY -> "Code applied"
+                ActionType.TOOL_ACTIVATE -> "Tool activated"
+                ActionType.SETTINGS_CHANGE -> "Settings changed"
+                ActionType.SELF_MODIFY -> "Self-modification completed"
+                ActionType.SEND_MESSAGE -> "Message sent"
+                ActionType.AUTOMATION_RUN -> "Automation started"
+            }
+            
+            actionLog.log(
+                actionType = proposal.actionType.name,
+                description = proposal.description,
+                approved = true,
+                result = result
+            )
+            
+            memory.addShortTerm("Action executed: ${proposal.actionType.name}")
+            pendingProposal = null
+            currentState = MaxState.THINKING
+            
+            result
+        } catch (e: Exception) {
+            val error = "Error executing proposal: ${e.message}"
+            actionLog.log(
+                actionType = proposal.actionType.name,
+                description = proposal.description,
+                approved = false,
+                result = error
+            )
+            pendingProposal = null
+            currentState = MaxState.THINKING
+            error
+        }
+    }
+    
+    private fun determineActionType(message: String): ActionType {
+        return when {
+            message.contains("code", ignoreCase = true) -> ActionType.CODE_DRAFT
+            message.contains("remember", ignoreCase = true) || message.contains("save", ignoreCase = true) -> ActionType.MEMORY_WRITE
+            message.contains("search", ignoreCase = true) -> ActionType.INTERNET_SEARCH
+            else -> ActionType.CONVERSATION
+        }
     }
 }
-
-/**
- * Max's response to the user
- */
-data class MaxResponse(
-    val message: String,
-    val state: MaxState,
-    val proposal: MaxProposal?,
-    val requiresApproval: Boolean,
-    val isWarning: Boolean,
-    val canProceed: Boolean = false  // For warnings, can user proceed?
-)

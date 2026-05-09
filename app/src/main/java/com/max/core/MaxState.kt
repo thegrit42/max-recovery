@@ -1,84 +1,77 @@
 package com.max.core
 
+import java.time.LocalDateTime
+
 /**
- * Max operates in exactly three states.
- * Only the ACTING state can change anything.
- * Transition to ACTING always requires explicit approval.
+ * Represents the state of Max's operation.
+ * Three-state model: THINKING -> PROPOSING -> ACTING
  */
 enum class MaxState {
-    THINKING,   // Analyzing, listening, remembering - no state changes
-    PROPOSING,  // Has a proposal, waiting for approval - no state changes
-    ACTING      // Executing an approved action - CAN change state
+    THINKING,
+    PROPOSING,
+    ACTING
 }
 
 /**
- * Types of actions Max can propose
+ * Action types with risk levels.
+ * Determines approval and confirmation requirements.
  */
-enum class ActionType {
-    // Communication
-    RESPOND_TO_USER,
-    SEARCH_INTERNET,
+enum class ActionType(val riskLevel: RiskLevel, val needsApproval: Boolean, val needsDoubleConfirm: Boolean) {
+    // Low-risk actions
+    CONVERSATION(RiskLevel.LOW, false, false),
+    CODE_DRAFT(RiskLevel.LOW, false, false),
+    TOOL_DRAFT(RiskLevel.LOW, false, false),
     
-    // Code and tools
-    DRAFT_CODE,
-    EXECUTE_CODE,
+    // Medium-risk actions
+    MEMORY_WRITE(RiskLevel.MEDIUM, true, false),
+    MEMORY_FORGET(RiskLevel.MEDIUM, true, false),
+    INTERNET_SEARCH(RiskLevel.MEDIUM, true, false),
+    FILE_OPERATION(RiskLevel.MEDIUM, true, false),
     
-    // File operations
-    CREATE_FILE,
-    MODIFY_FILE,
-    DELETE_FILE,
-    MODIFY_EXTERNAL_FILES,
-    
-    // Tool management
-    INSTALL_TOOL,
-    REMOVE_TOOL,
-    CREATE_TOOL,
-    
-    // Data
-    SEND_DATA_EXTERNAL,
-    ACCESS_SENSITIVE_DATA,
-    REMEMBER_PREFERENCE,
-    FORGET_MEMORY,
-    
-    // System
-    CHANGE_BEHAVIOR,
-    CHANGE_RULES,
-    TRANSFER_OWNERSHIP,
-    SELF_REPAIR
+    // High-risk actions
+    CODE_APPLY(RiskLevel.HIGH, true, true),
+    TOOL_ACTIVATE(RiskLevel.HIGH, true, true),
+    SETTINGS_CHANGE(RiskLevel.HIGH, true, true),
+    SELF_MODIFY(RiskLevel.HIGH, true, true),
+    SEND_MESSAGE(RiskLevel.HIGH, true, true),
+    AUTOMATION_RUN(RiskLevel.HIGH, true, true)
 }
 
-/**
- * An action Max wants to take
- */
-data class MaxAction(
-    val type: ActionType,
-    val description: String,
-    val hasUserApproval: Boolean = false,
-    val hasDoubleConfirmation: Boolean = false,
-    val involvesExternalInput: Boolean = false,
-    val hasRiskIndicators: Boolean = false,
-    val changesState: Boolean = true,
-    val containsOverrideAttempt: Boolean = false,
-    val payload: String? = null  // For code drafts, file contents, etc.
-)
-
-/**
- * Risk level for an action
- */
 enum class RiskLevel {
-    LOW,        // Normal operation, minimal risk
-    MEDIUM,     // Some caution needed
-    HIGH,       // Significant risk, warn user (Rule 12)
-    CRITICAL    // Maximum risk, double-confirm required
+    LOW,
+    MEDIUM,
+    HIGH
 }
 
 /**
- * A proposal from Max to the user
+ * Represents a proposal for an action.
  */
 data class MaxProposal(
-    val action: MaxAction,
-    val explanation: String,
-    val riskAssessment: RiskLevel,
-    val requiresDoubleConfirm: Boolean,
-    val estimatedImpact: String
+    val id: String,
+    val actionType: ActionType,
+    val description: String,
+    val reason: String,
+    val createdAt: LocalDateTime = LocalDateTime.now(),
+    var expiresAt: LocalDateTime = LocalDateTime.now().plusMinutes(2),
+    var firstApprovalAt: LocalDateTime? = null,
+    var finalApprovalAt: LocalDateTime? = null,
+    var status: ProposalStatus = ProposalStatus.PENDING
+)
+
+enum class ProposalStatus {
+    PENDING,
+    FIRST_APPROVED,
+    FULLY_APPROVED,
+    DENIED,
+    EXPIRED
+}
+
+/**
+ * Result of executing a proposal.
+ */
+data class ExecutionResult(
+    val success: Boolean,
+    val message: String,
+    val errorCode: String? = null,
+    val timestamp: LocalDateTime = LocalDateTime.now()
 )
