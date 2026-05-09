@@ -32,8 +32,8 @@ import java.io.File
  */
 
 data class ModelConfig(
-    val name: String = "Qwen2.5-Coder-7B-Instruct-abliterated",
-    val path: String = "/storage/emulated/0/Download/Qwen2.5-Coder-7B-Instruct-abliterated-Q4_K_M.gguf",
+    val name: String,
+    val path: String,
     val contextWindow: Int = 32768,
     val maxTokens: Int = 4096,
     val temperature: Float = 0.7f,
@@ -60,21 +60,14 @@ interface AIBackend {
 }
 
 data class ModelInfo(
-    val name: String = "Qwen2.5-Coder-7B-Instruct-abliterated",
-    val provider: String = "Alibaba/Qwen",
-    val parameters: String = "7B",
+    val name: String,
+    val provider: String,
+    val parameters: String,
     val contextWindow: Int = 32768,
-    val license: String = "Apache 2.0",
-    val quantization: String = "Q4_K_M",
-    val sizeGB: Double = 4.68,
-    val capabilities: List<String> = listOf(
-        "conversation",
-        "code_generation",
-        "code_debugging",
-        "tool_design",
-        "reasoning",
-        "instruction_following"
-    ),
+    val license: String,
+    val quantization: String,
+    val sizeGB: Double,
+    val capabilities: List<String>,
     val abliterated: Boolean = true
 )
 
@@ -132,7 +125,22 @@ enum class Role {
  * Model is already on device at /storage/emulated/0/Download/
  */
 class QwenCoderBackend(
-    private val modelConfig: ModelConfig = ModelConfig(),
+    private val modelConfig: ModelConfig = ModelConfig(
+        name = "Qwen3-4B-abliterated-v2",
+        path = "/storage/emulated/0/Download/Qwen3-4B-abliterated-v2-Q4_K_M.gguf",
+        provider = "huihui-ai",
+        parameters = "4B",
+        license = "Apache 2.0",
+        quantization = "Q4_K_M",
+        sizeGB = 2.5,
+        capabilities = listOf(
+            "conversation",
+            "reasoning",
+            "planning",
+            "tool_design",
+            "general_code"
+        )
+    ),
     private val maxTokens: Int = 4096,
     private val temperature: Float = 0.7f
 ) : AIBackend {
@@ -156,6 +164,8 @@ CAPABILITIES:
 - You can draft code and tools
 - You can analyze and advise
 - You can search the internet WHEN ASKED
+- You can reason deeply when needed
+- You can plan clearly and precisely
 - You CANNOT apply changes without approval
 - You CANNOT modify yourself
 
@@ -170,7 +180,7 @@ CODE STYLE:
 - Point out potential issues
 - No placeholders or TODOs
 
-You are running on Qwen2.5-Coder-7B. You are capable and efficient.
+You are running on Qwen3-4B-abliterated-v2. Be steady, precise, and useful.
 """.trimIndent()
 
     override suspend fun loadModel(): LoadResult = withContext(Dispatchers.IO) {
@@ -181,7 +191,7 @@ You are running on Qwen2.5-Coder-7B. You are capable and efficient.
         if (!modelFile.exists()) {
             return@withContext LoadResult.Failure(
                 error = "Model not found: ${modelConfig.path}",
-                suggestion = "Download Qwen2.5-Coder-7B-Instruct-abliterated-Q4_K_M.gguf to your Download folder"
+                suggestion = "Download Qwen3-4B-abliterated-v2-Q4_K_M.gguf to your Download folder"
             )
         }
 
@@ -293,6 +303,7 @@ You are running on Qwen2.5-Coder-7B. You are capable and efficient.
                 UserIntent.REQUEST_TOOL -> "I detected a tool request and prepared a tool-creation action."
                 UserIntent.REQUEST_MEMORY -> "I detected a memory request and prepared a memory action."
                 UserIntent.REQUEST_CHANGE -> "I detected a change request and prepared a change action."
+                UserIntent.CHAT, UserIntent.ASK_QUESTION -> "I detected a conversation request and will respond normally."
                 else -> "Detected intent: $intent"
             }
         )
@@ -439,3 +450,39 @@ You are running on Qwen2.5-Coder-7B. You are capable and efficient.
         }
     }
 }
+
+object MaxModelProfiles {
+    val primary = ModelConfig(
+        name = "Qwen3-4B-abliterated-v2",
+        path = "/storage/emulated/0/Download/Qwen3-4B-abliterated-v2-Q4_K_M.gguf",
+        provider = "huihui-ai",
+        parameters = "4B",
+        license = "Apache 2.0",
+        quantization = "Q4_K_M",
+        sizeGB = 2.5,
+        capabilities = listOf(
+            "conversation",
+            "reasoning",
+            "planning",
+            "tool_design",
+            "general_code"
+        )
+    )
+
+    val secondary = ModelConfig(
+        name = "Phi-4-mini-instruct-abliterated",
+        path = "/storage/emulated/0/Download/Phi-4-mini-instruct-abliterated-Q4_K_M.gguf",
+        provider = "Melvin56",
+        parameters = "3.8B",
+        license = "MIT",
+        quantization = "Q4_K_M",
+        sizeGB = 2.49,
+        capabilities = listOf(
+            "reasoning",
+            "code_generation",
+            "analysis",
+            "backup_reasoning"
+        )
+    )
+}
+
